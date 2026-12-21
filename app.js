@@ -71,6 +71,7 @@ const S = {
   wDraft: null,  // {date, value} while the weight box is being typed in
   mode: window.claude && window.claude.use ? 'claude' : 'firebase', // inside Claude, or hosted on its own with Firebase
   email: null, authChecked: false, authView: 'signin', authBusy: false, authEmail: '', needsSetup: false, auth: null, fdb: null,
+  openRow: null, // entry id whose delete button is showing
   combos: [],    // saved meal combos, newest first
   dl: null,      // downloads capability, when this view has it
   exporting: false,
@@ -490,7 +491,7 @@ function render() {
 }
 
 function setTab(tab) {
-  S.tab = tab;
+  S.tab = tab; S.openRow = null;
   if (tab !== 'foods') $('#view').innerHTML = '';
   renderNav(); renderTop();
   if (tab === 'foods') { buildFoodsShell(); renderFoodsList(); } else render();
@@ -498,7 +499,7 @@ function setTab(tab) {
 }
 
 function setDate(date) {
-  S.date = date;
+  S.date = date; S.openRow = null;
   subscribeDay(date);
   render();
 }
@@ -557,9 +558,11 @@ function viewLog() {
     const rows = list.length ? list.map(e => {
       const f = e.foodId ? foodById(e.foodId) : null;
       const ic = e.unit === 'entry' ? tile('bolt', 'y') : catTile(f?.cat);
-      return `<button type="button" class="ent" data-act="editentry" data-id="${esc(e.id)}">${ic}
+      return `<div class="entwrap${S.openRow === e.id ? ' open' : ''}" data-id="${esc(e.id)}">
+        <button type="button" class="entdel" data-act="delrow" data-id="${esc(e.id)}" aria-label="Delete ${esc(e.name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button type="button" class="ent" data-act="editentry" data-id="${esc(e.id)}">${ic}
         <span><span class="en">${esc(e.name)}</span><br><span class="em">${e.unit === 'entry' ? 'Quick add' : esc(qtyLabel(e.qty, e.unit))} · P ${fmt(e.p)} · C ${fmt(e.c)} · F ${fmt(e.f)}</span></span>
-        <span class="ek">${kfmt(e.kcal)}</span></button>`;
+        <span class="ek">${kfmt(e.kcal)}</span></button></div>`;
     }).join('') : `<div class="empty-ill">${tile('plate', 'g')}<span>Nothing here yet.</span></div>`;
     return `<section class="meal"><div class="meal-h">${mealTile(m)}<h2>${m}</h2><span class="mk">${list.length ? kfmt(mk) + ' kcal' : ''}</span></div>
       ${rows}<div class="mealfoot"><button type="button" class="add" data-act="add" data-meal="${m}">+ Add food</button>${list.length ? `<button type="button" class="add alt" data-act="savecombo" data-meal="${m}">Save as combo</button>` : ''}</div></section>`;
@@ -1109,8 +1112,9 @@ function toast(msg) {
 
 /* ---------- events ---------- */
 document.addEventListener('click', ev => {
+  if (Date.now() < swipeBlockUntil) { ev.preventDefault(); return; }
   const el = ev.target.closest('[data-act]');
-  if (!el) return;
+  if (!el) { if (S.openRow) setOpenRow(null); return; }
   const a = el.dataset.act;
   const d = el.dataset;
   switch (a) {
@@ -1214,7 +1218,9 @@ document.addEventListener('click', ev => {
       } else logQuick(S.date, sheet.meal, name, m);
       closeSheet(); break;
     }
+    case 'delrow': deleteRow(d.id); break;
     case 'editentry': {
+      if (S.openRow) { setOpenRow(null); break; }
       const e = (S.days[S.date]?.entries || []).find(x => x.id === d.id);
       if (!e) break;
       if (e.unit === 'entry') openQuick(e.meal, e);
@@ -1277,6 +1283,74 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   const now = ymd(new Date());
   if (now !== S.today) { const onToday = S.date === S.today; S.today = now; if (onToday) setDate(now); else render(); }
+});
+
+/* ---------- swipe left on an entry: first swipe shows the X, a second swipe deletes ---------- */
+const ROW_OPEN = 76;
+let swipeBlockUntil = 0, drag = null;
+function setOpenRow(id) {
+  S.openRow = id;
+  document.querySelectorAll('.entwrap').forEach(w => w.classList.toggle('open', w.dataset.id === id));
+}
+function deleteRow(id) {
+  S.openRow = null;
+  const w = [...document.querySelectorAll('.entwrap')].find(n => n.dataset.id === id);
+  if (w) w.classList.add('gone');
+  setTimeout(() => removeEntry(S.date, id), w ? 180 : 0);
+}
+document.addEventListener('pointerdown', ev => {
+  const w = ev.target.closest('.entwrap');
+  if (!w || ev.target.closest('.entdel')) return;
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+  if (S.openRow && S.openRow !== w.dataset.id) setOpenRow(null);
+  drag = { w, id: w.dataset.id, x: ev.clientX, y: ev.clientY, base: w.classList.contains('open') ? -ROW_OPEN : 0, dx: 0, active: false };
+});
+document.addEventListener('pointermove', ev => {
+  if (!drag) return;
+  const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+  if (!drag.active) {
+    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+    if (Math.abs(dy) > Math.abs(dx)) { drag = null; return; } // a vertical scroll, not a swipe
+    drag.active = true; drag.w.classList.add('drag');
+    try { drag.w.setPointerCapture && drag.w.setPointerCapture(ev.pointerId); } catch (e) { /* fine */ }
+  }
+  drag.dx = dx;
+  drag.w.style.setProperty('--dx', Math.max(-ROW_OPEN - 70, Math.min(0, drag.base + dx)) + 'px');
+});
+function endDrag(cancel) {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (!d.active) return;
+  d.w.classList.remove('drag'); d.w.style.removeProperty('--dx');
+  swipeBlockUntil = Date.now() + 350;
+  if (cancel) return;
+  const open = d.w.classList.contains('open');
+  if (!open && d.dx < -40) setOpenRow(d.id);
+  else if (open && d.dx < -40) deleteRow(d.id);
+  else if (open && d.dx > 30) setOpenRow(null);
+}
+document.addEventListener('pointerup', () => endDrag(false));
+document.addEventListener('pointercancel', () => endDrag(true));
+
+/* ---------- keep the box you are typing in above the keyboard ---------- */
+function syncViewport() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+  const root = document.documentElement;
+  root.style.setProperty('--kb', kb + 'px');
+  if (kb > 80) root.style.setProperty('--sheet-max', Math.round(vv.height - 8) + 'px'); else root.style.removeProperty('--sheet-max');
+  root.classList.toggle('kb', kb > 80);
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', syncViewport);
+  window.visualViewport.addEventListener('scroll', syncViewport);
+  syncViewport();
+}
+document.addEventListener('focusin', ev => {
+  const el = ev.target;
+  if (!el.matches || !el.matches('input, select, textarea')) return;
+  setTimeout(() => { try { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (e) { /* ignore */ } }, 300);
 });
 
 /* ---------- boot ---------- */
